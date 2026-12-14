@@ -27,6 +27,10 @@
     .logo img { width: 26px; height: 26px; }
     .logo small { font-weight: 500; color: #8090b0; font-size: 0.72rem; }
     .spacer { flex: 1; }
+    #tpl-info { font-size: 0.7rem; color: #8090b0; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #tpl-info b { color: #1a2e5a; font-weight: 600; }
+    #tpl-info a { color: #2454c7; cursor: pointer; margin-left: 6px; font-weight: 600; text-decoration: none; }
+    #tpl-info a:hover { text-decoration: underline; }
     .btn {
       display: inline-flex; align-items: center; gap: 6px;
       padding: 7px 13px; border-radius: 8px; border: 1.5px solid #e5e9f0;
@@ -244,6 +248,8 @@
     <button class="tab" data-view="records">&#9776; Records <span class="badge" id="rec-badge" title="Pending"></span></button>
   </div>
   <div class="spacer"></div>
+  <span id="tpl-info" title="RFQ template in use"></span>
+  <button class="btn" id="btn-tpl" onclick="$('tpl-input').click()" title="Use a different RFQ template PDF (the layout is detected automatically)">&#128196; Change template</button>
   <button class="btn" onclick="$('pr-input').click()">&#128194; Upload PR(s)</button>
   <button class="btn btn-primary" id="btn-dl" onclick="downloadCurrent()" disabled>&#11015; Download RFQ</button>
   <button class="btn btn-green" id="btn-dl-all" onclick="downloadAll()" disabled title="All pending PRs in one PDF">&#11015; Download all pending</button>
@@ -253,7 +259,7 @@
 </div>
 
 <div id="tpl-banner">
-  &#9888; RFQ template (rfq-template.pdf) could not be loaded automatically. Choose the template PDF once &mdash; it will be remembered on this computer.
+  &#9888; RFQ template (rfq-template.pdf) could not be loaded automatically. Choose a template PDF once &mdash; it will be remembered on this computer.
   <button class="btn btn-sm" onclick="$('tpl-input').click()">Choose template PDF</button>
 </div>
 
@@ -368,29 +374,156 @@ function toast(msg, type = 'info') {
   setTimeout(() => d.remove(), type === 'error' ? 6000 : 3500);
 }
 
+// ── Template geometry auto-detection ───────────────────────
+// A changed template is measured instead of assumed: text anchors come from pdf.js,
+// lines / the blue header band from a rendered bitmap of the template page.
+const TPL_DEFAULT = JSON.parse(JSON.stringify(TPL));
+async function detectGeometry(bytes) {
+  const doc = await pdfjsLib.getDocument({ data: bytes.slice(), standardFontDataUrl: STD_FONTS, disableFontFace: true }).promise;
+  try {
+    const page = await doc.getPage(1);
+    const v1 = page.getViewport({ scale: 1 });
+    const g = { w: v1.width, h: v1.height };
+    const tc = await page.getTextContent();
+    const T = tc.items.filter(i => i.str.trim()).map(i => ({ s: i.str.trim(), x: i.transform[4], y: v1.height - i.transform[5], w: i.width }));
+    const find = (re, pred = () => true) => T.find(t => re.test(t.s) && pred(t));
+    const need = (name, t) => { if (!t) throw new Error(name + ' not found'); return t; };
+
+    const closing = need('"After having carefully read…"', find(/^After having carefully/i));
+    const supplier = need('"Supplier’s Representative"', find(/^Supplier.?s Representative/i));
+    const prLabel = need('"Purchase Request No."', find(/^Purchase Request No/i));
+    const abcLabel = need('"Approved Budget"', find(/^Approved Budget/i));
+    const dateLabel = need('"Date:"', find(/^Date:?$/i, t => t.x > 300 && t.y < 260));
+    const deadline = need('deadline underscores', find(/^_{10,}/, t => t.y < 400));
+    const foot = need('footer line', find(/^_{40,}/, t => t.y > 700));
+    const closeBase = closing.y, supBase = supplier.y;
+    Object.assign(g, {
+      closing:  { top: closeBase - 11.5, bottom: closeBase + 18.5 },
+      supplier: { top: supBase - 12.4,   bottom: supBase + 119.6 },
+      footer:   { top: foot.y - 7.9,     bottom: v1.height },
+    });
+
+    // bitmap: blue header band + vertical rules
+    const S = 2, vp = page.getViewport({ scale: S });
+    const cv = document.createElement('canvas'); cv.width = Math.round(vp.width); cv.height = Math.round(vp.height);
+    const cx = cv.getContext('2d', { willReadFrequently: true });
+    cx.fillStyle = '#fff'; cx.fillRect(0, 0, cv.width, cv.height);
+    await page.render({ canvasContext: cx, viewport: vp }).promise;
+    const px = (x, y) => cx.getImageData(Math.round(x * S), Math.round(y * S), 1, 1).data;
+    const isBlue = d => d[2] > 110 && d[0] < 50 && d[1] < 100;
+    const isDark = d => d[0] < 110 && d[1] < 110 && d[2] < 110;
+
+    // header band: longest blue run on a few x positions below the IMPORTANT list
+    let band = null;
+    for (const x of [50, 52, 54, 76, 80]) {
+      const col = cx.getImageData(Math.round(x * S), 0, 1, cv.height).data;
+      let st = -1;
+      for (let y = 0; y <= cv.height; y++) {
+        const b = y < cv.height && isBlue([col[y * 4], col[y * 4 + 1], col[y * 4 + 2]]);
+        if (b && st < 0) st = y;
+        if (!b && st >= 0) { if (y - st > 20 && (!band || y - st > band.e - band.s)) band = { s: st, e: y }; st = -1; }
+      }
+    }
+    if (!band) throw new Error('blue table header not found');
+    const hdrTop = band.s / S - 0.9, hdrBot = band.e / S + 0.6;
+    g.tableHeader = { top: hdrTop, bottom: hdrBot + 0.6 };
+    g.head = { top: 0, bottom: hdrBot + 0.6 };
+    g.rowsTop = hdrBot;
+
+    // dark vertical rules, scanned along one horizontal line
+    const runs = (y, from = 0, to = v1.width) => {
+      const row = cx.getImageData(0, Math.round(y * S), cv.width, 1).data, out = [];
+      let st = -1;
+      for (let x = Math.round(from * S); x <= Math.round(to * S); x++) {
+        const d = x < cv.width ? [row[x * 4], row[x * 4 + 1], row[x * 4 + 2]] : [255, 255, 255];
+        const k = isDark(d);
+        if (k && st < 0) st = x;
+        if (!k && st >= 0) { if (x - st <= 4) out.push((st + x) / 2 / S); st = -1; }
+      }
+      return out;
+    };
+    const cols = runs(hdrBot + 6);
+    if (cols.length === 9) g.cols = cols.map(c => +(c - 0.1).toFixed(1));
+    const boxRule = runs(prLabel.y - 8.4);       // just below the box's top rule, above the text
+    if (boxRule.length >= 6) {
+      const r = boxRule.map(c => +(c - 0.1).toFixed(1));
+      g.fields = {
+        prNo:     { x0: r[1], x1: r[2], base: prLabel.y },
+        abc:      { x0: r[1], x1: r[2], base: abcLabel.y },
+        canvass:  { x0: r[4], x1: r[5], base: prLabel.y },
+        date:     { x0: r[4], x1: r[5], base: dateLabel.y },
+        deadline: { x0: deadline.x, x1: deadline.x + deadline.w, base: deadline.y - 1.3 },
+      };
+    }
+    return g;
+  } finally { await doc.destroy(); }
+}
+function applyGeometry(g) {
+  const keep = JSON.parse(JSON.stringify(TPL_DEFAULT));
+  const merged = Object.assign(keep, g || {});
+  merged.fields = Object.assign({}, TPL_DEFAULT.fields, (g && g.fields) || {});
+  Object.assign(TPL, merged);
+}
+
 // ── Template ───────────────────────────────────────────────
-async function loadTemplate() {
+const TPL_KEYS = { b64: 'rfqTemplateB64', name: 'rfqTemplateName', custom: 'rfqTemplateCustom' };
+async function fetchDefaultTemplate() {
   try {
     const r = await fetch('rfq-template.pdf', { cache: 'no-cache' });
     if (r.ok) return new Uint8Array(await r.arrayBuffer());
   } catch (_) { /* file:// or offline */ }
-  const b64 = localStorage.getItem('rfqTemplateB64');
-  return b64 ? b64ToBytes(b64) : null;
+  return null;
+}
+// Apply a template: measure its layout, remember it, refresh the UI.
+async function useTemplate(bytes, name, custom, quiet = false) {
+  let geomOk = true;
+  try { applyGeometry(await detectGeometry(bytes)); }
+  catch (err) {
+    geomOk = false; applyGeometry(null);
+    console.warn('Template layout detection failed:', err);
+    toast('Could not detect this template\'s layout (' + err.message + '). Using the standard AFD-PIM-FPR-004 positions.', 'error');
+  }
+  state.template = bytes; state.tplName = name; state.tplCustom = custom;
+  $('tpl-banner').classList.remove('show');
+  updateTplInfo();
+  schedulePreview(0);
+  if (!quiet && geomOk) toast(custom ? `Template changed: ${name}` : 'Default template restored', 'success');
+}
+function updateTplInfo() {
+  $('tpl-info').innerHTML = state.template
+    ? (state.tplCustom ? `Template: <b>${esc(state.tplName)}</b><a data-reset-tpl title="Go back to rfq-template.pdf">reset</a>` : 'Template: default')
+    : '';
+}
+$('tpl-info').addEventListener('click', e => { if (e.target.closest('[data-reset-tpl]')) resetTemplate(); });
+async function resetTemplate() {
+  localStorage.removeItem(TPL_KEYS.custom); localStorage.removeItem(TPL_KEYS.name);
+  const bytes = await fetchDefaultTemplate();
+  if (!bytes) { state.template = null; updateTplInfo(); $('tpl-banner').classList.add('show'); toast('Default template (rfq-template.pdf) could not be loaded — choose a template PDF.', 'error'); return; }
+  await useTemplate(bytes, 'rfq-template.pdf', false);
+}
+async function initTemplate() {
+  const b64 = localStorage.getItem(TPL_KEYS.b64);
+  if (localStorage.getItem(TPL_KEYS.custom) === '1' && b64) {
+    await useTemplate(b64ToBytes(b64), localStorage.getItem(TPL_KEYS.name) || 'custom template', true, true);
+    return;
+  }
+  const bytes = await fetchDefaultTemplate();
+  if (bytes) { await useTemplate(bytes, 'rfq-template.pdf', false, true); return; }
+  if (b64) { await useTemplate(b64ToBytes(b64), localStorage.getItem(TPL_KEYS.name) || 'saved template', true, true); return; }
+  $('tpl-banner').classList.add('show');
 }
 $('tpl-input').addEventListener('change', async e => {
   const f = e.target.files[0]; e.target.value = '';
   if (!f) return;
   const bytes = new Uint8Array(await f.arrayBuffer());
+  try { await PDFDocument.load(bytes, { ignoreEncryption: true }); }
+  catch (err) { toast('Not a valid PDF: ' + err.message, 'error'); return; }
   try {
-    const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
-    const { width, height } = doc.getPage(0).getSize();
-    if (Math.abs(width - TPL.w) > 2 || Math.abs(height - TPL.h) > 2) toast('Warning: this template has a different page size than AFD-PIM-FPR-004; positions may be off.', 'error');
-  } catch (err) { toast('Not a valid PDF: ' + err.message, 'error'); return; }
-  state.template = bytes;
-  try { localStorage.setItem('rfqTemplateB64', bytesToB64(bytes)); } catch (_) {}
-  $('tpl-banner').classList.remove('show');
-  toast('Template loaded', 'success');
-  schedulePreview(0);
+    localStorage.setItem(TPL_KEYS.b64, bytesToB64(bytes));
+    localStorage.setItem(TPL_KEYS.name, f.name);
+    localStorage.setItem(TPL_KEYS.custom, '1');
+  } catch (err) { toast('Template is in use but too large to remember: ' + err.message, 'error'); }
+  await useTemplate(bytes, f.name, true);
 });
 
 /* ════════════════════════════════════════════════════════════
@@ -418,6 +551,36 @@ function joinItems(items) {
 const isNumeric = s => /^[₱P]?\s*[\d,]+(\.\d+)?$/.test(s.replace(/^PHP\s*/i, ''));
 const isBlank = s => !s || /^[_\s:.-]*$/.test(s);
 
+// ── OCR (only used when the PR No. is a stamped image, e.g. a PNPKI signature) ──
+const TESS_URL = 'https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js';
+let ocrWorker = null;
+function loadScript(src) {
+  return new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = () => rej(new Error('could not load ' + src)); document.head.appendChild(s); });
+}
+async function getOCR() {
+  if (!ocrWorker) {
+    if (!window.Tesseract) await loadScript(TESS_URL);
+    const w = await Tesseract.createWorker('eng');
+    await w.setParameters({ tessedit_char_whitelist: '0123456789-', tessedit_pageseg_mode: '7' });
+    ocrWorker = w;
+  }
+  return ocrWorker;
+}
+// rect = {x0,y0,x1,y1} in viewport-scale-1 units (top-left origin)
+async function ocrRegion(page, rect) {
+  const S = 6, pad = 3;
+  const x0 = rect.x0 - pad, y0 = rect.y0 - pad, w = (rect.x1 - rect.x0) + 2 * pad, h = (rect.y1 - rect.y0) + 2 * pad;
+  const c = document.createElement('canvas');
+  c.width = Math.round(w * S) + 40; c.height = Math.round(h * S) + 40;      // 20px white margin all round
+  const cx = c.getContext('2d');
+  cx.fillStyle = '#fff'; cx.fillRect(0, 0, c.width, c.height);
+  const vp = page.getViewport({ scale: S, offsetX: -x0 * S + 20, offsetY: -y0 * S + 20 });
+  await page.render({ canvasContext: cx, viewport: vp }).promise;
+  const worker = await getOCR();
+  const { data } = await worker.recognize(c);
+  return (data.text || '').replace(/\s+/g, '').replace(/[–—−]/g, '-');
+}
+
 async function parsePR(bytes, fileName) {
   const doc = await pdfjsLib.getDocument({ data: bytes }).promise;
   const pr = {
@@ -441,7 +604,13 @@ async function parsePR(bytes, fileName) {
     }
     if (items.length) textFound = true;
     const lines = groupLines(items);
-    const annots = (await page.getAnnotations()).map(a => {
+    const allAnnots = await page.getAnnotations();
+    const sigRects = allAnnots.filter(a => a.fieldType === 'Sig' || a.subtype === 'Stamp').map(a => {
+      const r = vp.convertToViewportRectangle(a.rect);
+      return { x0: Math.min(r[0], r[2]), x1: Math.max(r[0], r[2]), y0: Math.min(r[1], r[3]), y1: Math.max(r[1], r[3]) };
+    });
+    let ocrTarget = null;
+    const annots = allAnnots.map(a => {
       const r = vp.convertToViewportRectangle(a.rect);
       const text = (a.contentsObj && a.contentsObj.str) || (a.richText && a.richText.str)
         || (Array.isArray(a.textContent) ? a.textContent.join(' ') : '') || (typeof a.fieldValue === 'string' ? a.fieldValue : '');
@@ -460,6 +629,10 @@ async function parsePR(bytes, fileName) {
             const a = annots.find(a => a.y1 > it.y - it.h - 6 && a.y0 < it.y + 6 && a.x1 > it.x && a.x0 < it.x + it.w + 220);
             if (a) v = a.text;
           }
+          if (!v) {   // a stamped / signature image sits on the blank — read it with OCR below
+            const sg = sigRects.find(r => r.y1 > it.y - it.h - 8 && r.y0 < it.y + 8 && r.x1 > it.x + it.w * 0.3 && r.x0 < it.x + it.w + 160);
+            if (sg) ocrTarget = sg;
+          }
           pr.prNo = v;
         }
         if (!pr.prDate && (m = it.s.match(/^Date\s*:?\s*(.*)$/i)) && !cols) {
@@ -477,6 +650,14 @@ async function parsePR(bytes, fileName) {
           pr.purpose = parts.join(' ');
         }
       });
+    }
+
+    if (!pr.prNo && ocrTarget) {
+      try {
+        const txt = await ocrRegion(page, ocrTarget);
+        const m = txt.match(/\d{3,4}-\d{1,6}(?:-\d{1,6})?/);
+        if (m) { pr.prNo = m[0]; pr.prNoOcr = true; }
+      } catch (err) { console.warn('OCR failed:', err); }
     }
 
     // ---- item table ----
@@ -542,7 +723,8 @@ async function parsePR(bytes, fileName) {
 
   if (!textFound) pr.warnings.push('No text found in this PDF (scanned image?). Please type the details manually.');
   else if (!pr.items.length) pr.warnings.push('No items were detected in the PR table. Please add them manually.');
-  if (!pr.prNo) pr.warnings.push('PR No. was not found — please type it.');
+  if (pr.prNoOcr) pr.warnings.push(`PR No. "${pr.prNo}" was read from a signature/stamp image by OCR — please check it.`);
+  else if (!pr.prNo) pr.warnings.push('PR No. was not found — please type it.');
   if (total == null) {
     const sum = pr.items.reduce((s, i) => s + (parseNum(i.total) || 0), 0);
     if (sum) total = sum;
@@ -1162,11 +1344,7 @@ state.prs = loadDB();
   state.selId = pend.length ? pend[0].id : null;
 }
 render(false);
-(async () => {
-  state.template = await loadTemplate();
-  if (!state.template) $('tpl-banner').classList.add('show');
-  else schedulePreview(0);
-})();
+initTemplate();
 </script>
 </body>
 </html>
