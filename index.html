@@ -112,6 +112,12 @@
       padding: 6px 8px; font-size: 0.8rem; color: #1a2e5a; outline: none; transition: border-color 0.15s;
     }
     .field input:focus, .items textarea:focus, .items input:focus { border-color: #2454c7; background: #fff; }
+    .field input.missing { border-color: #f0b35a; background: #fffaf0; }
+    .field label .eye { float: right; border: none; background: transparent; color: #2454c7; font-size: 0.64rem; font-weight: 600; cursor: pointer; padding: 0 2px; }
+    .field label .eye:hover { text-decoration: underline; }
+    .field.is-hidden label { color: #b0bcd4; }
+    .field.is-hidden input { opacity: 0.45; background: repeating-linear-gradient(135deg, #f4f6fa, #f4f6fa 6px, #eef1f7 6px, #eef1f7 12px); }
+    .field .hidnote { font-size: 0.64rem; color: #a0aec0; margin-top: 2px; }
     .field .hint { font-size: 0.64rem; color: #a0aec0; margin-top: 2px; }
     .info { font-size: 0.74rem; color: #5a6a8a; line-height: 1.5; background: #f8f9fc; border-radius: 8px; padding: 8px 10px; }
     .info b { color: #1a2e5a; }
@@ -577,6 +583,19 @@ function wrap(font, size, text, maxW) {
   return lines;
 }
 
+// Fields that are left blank on the printed RFQ (remembered on this computer)
+const HID_KEY = 'rfqHiddenFields';
+function hiddenFields() {
+  try { return JSON.parse(localStorage.getItem(HID_KEY) || '{}') || {}; } catch (_) { return {}; }
+}
+function fieldBlock(key, label, pr, extra = '', attrs = '') {
+  const hid = hiddenFields()[key];
+  return `<div class="field ${hid ? 'is-hidden' : ''}" ${attrs}>
+    <label>${label}<button type="button" class="eye" data-hide-f="${key}" title="${hid ? 'Print this field again' : 'Leave this field blank on the RFQ'}">${hid ? 'Show' : 'Hide'}</button></label>
+    <input data-f="${key}" value="${esc(pr[key])}" ${extra}>
+    ${hid ? '<div class="hidnote">Hidden &mdash; left blank on the RFQ</div>' : ''}</div>`;
+}
+
 async function buildRFQ(prs) {
   if (!state.template) throw new Error('RFQ template is not loaded');
   const out = await PDFDocument.create();
@@ -651,10 +670,11 @@ async function renderPR(out, tpl, F, pr) {
   // Header values
   const fl = TPL.fields;
   fitText(page, pr.prNo, fl.prNo, F.bold);
-  fitText(page, pr.abc ? 'PHP ' + pr.abc.replace(/^(PHP|₱|P)\s*/i, '') : '', fl.abc, F.bold);
+  const hid = hiddenFields();
+  if (!hid.abc) fitText(page, pr.abc ? 'PHP ' + pr.abc.replace(/^(PHP|₱|P)\s*/i, '') : '', fl.abc, F.bold);
   fitText(page, pr.canvassNo, fl.canvass, F.bold);
-  fitText(page, pr.date, fl.date, F.bold);
-  fitText(page, pr.deadline, fl.deadline, F.bold, 9, 'center');
+  if (!hid.date) fitText(page, pr.date, fl.date, F.bold);
+  if (!hid.deadline) fitText(page, pr.deadline, fl.deadline, F.bold, 9, 'center');
 
   // Item rows
   for (const row of rows) {
@@ -962,12 +982,12 @@ function renderEditor() {
         <span>${detailsCollapsed() ? 'Show' : 'Hide'}</span>
       </div>
       <div class="sec-body"><div class="grid2">
-        <div class="field"><label>Purchase Request No.</label><input data-f="prNo" value="${esc(pr.prNo)}"></div>
+        <div class="field"><label>Purchase Request No.</label><input data-f="prNo" class="${pr.prNo ? '' : 'missing'}" value="${esc(pr.prNo)}" placeholder="not printed on the PR — type it here"></div>
         <div class="field"><label>Canvass No.</label><input data-f="canvassNo" value="${esc(pr.canvassNo)}" placeholder="e.g. 2026-12-001">
           <div class="hint">Next PR will continue the numbering automatically</div></div>
-        <div class="field"><label>Approved Budget for the Contract (ABC)</label><input data-f="abc" value="${esc(pr.abc)}"></div>
-        <div class="field"><label>Date</label><input data-f="date" value="${esc(pr.date)}"></div>
-        <div class="field" style="grid-column: span 2"><label>Deadline for the submission of bids</label><input data-f="deadline" value="${esc(pr.deadline)}" placeholder="e.g. December 15, 2026, 5:00 PM"></div>
+        ${fieldBlock('abc', 'Approved Budget for the Contract (ABC)', pr)}
+        ${fieldBlock('date', 'Date', pr)}
+        ${fieldBlock('deadline', 'Deadline for the submission of bids', pr, 'placeholder="e.g. December 15, 2026, 5:00 PM"', 'style="grid-column: span 2"')}
       </div></div>
     </div>
     <div class="section">
@@ -1011,6 +1031,7 @@ $('editor').addEventListener('input', e => {
   if (t.dataset.f) {
     pr[t.dataset.f] = t.value;
     if (t.dataset.f === 'canvassNo' && t.value.trim()) localStorage.setItem('rfqLastCanvass', t.value.trim());
+    if (t.dataset.f === 'prNo') t.classList.toggle('missing', !t.value.trim());
     if (t.dataset.f === 'prNo' || t.dataset.f === 'abc') renderList();
   } else if (t.dataset.k) {
     pr.items[+t.dataset.i][t.dataset.k] = t.value;
@@ -1024,7 +1045,12 @@ $('editor').addEventListener('input', e => {
 $('editor').addEventListener('change', e => { if (e.target.dataset.opt) { current()[e.target.dataset.opt] = e.target.checked; touch(current()); schedulePreview(0); } });
 $('editor').addEventListener('click', e => {
   const pr = current(); if (!pr) return;
-  if (e.target.closest('[data-toggle-sec]')) {
+  if (e.target.closest('[data-hide-f]')) {
+    const k = e.target.closest('[data-hide-f]').dataset.hideF;
+    const h = hiddenFields(); h[k] = !h[k];
+    try { localStorage.setItem(HID_KEY, JSON.stringify(h)); } catch (_) {}
+    renderEditor(); schedulePreview(0);
+  } else if (e.target.closest('[data-toggle-sec]')) {
     const sec = $('sec-details');
     const c = sec.classList.toggle('collapsed');
     try { localStorage.setItem(SEC_KEY, c ? '1' : '0'); } catch (_) {}
