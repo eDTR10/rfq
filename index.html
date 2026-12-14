@@ -306,18 +306,18 @@ const STD_FONTS = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/standard_fon
  * ════════════════════════════════════════════════════════════ */
 const TPL = {
   w: 612, h: 936,
-  head:        { top: 0,   bottom: 509.2 },   // logo … IMPORTANT … table header row
-  tableHeader: { top: 483, bottom: 509.2 },   // repeated on continuation pages
-  closing:     { top: 611, bottom: 641 },     // "After having carefully read …"
-  supplier:    { top: 690, bottom: 822 },     // Supplier's Representative … Date of Quotation
+  head:        { top: 0,   bottom: 557.2 },   // logo … IMPORTANT … table header row
+  tableHeader: { top: 531, bottom: 557.2 },   // repeated on continuation pages
+  closing:     { top: 653, bottom: 683 },     // "After having carefully read …"
+  supplier:    { top: 694, bottom: 826 },     // Supplier's Representative … Date of Quotation
   footer:      { top: 845, bottom: 936 },     // office address
-  rowsTop: 508.6,
+  rowsTop: 556.6,
   contentBottom: 840,
   contTop: 54,                                 // where content starts on continuation pages
   cols: [48.4, 85.4, 135.4, 169.4, 375.4, 419.4, 471.4, 511.4, 556.4],
   fields: {
-    prNo:     { x0: 257.4, x1: 359.4, base: 184.9 },
-    abc:      { x0: 257.4, x1: 359.4, base: 197.7 },
+    prNo:     { x0: 256.4, x1: 359.4, base: 184.9 },
+    abc:      { x0: 256.4, x1: 359.4, base: 197.7 },
     canvass:  { x0: 441.4, x1: 560.4, base: 184.9 },
     date:     { x0: 441.4, x1: 560.4, base: 197.7 },
     deadline: { x0: 72,    x1: 227.3, base: 282.2 },
@@ -616,7 +616,7 @@ async function renderPR(out, tpl, F, pr) {
   const C = TPL.cols;
   const closingH = TPL.closing.bottom - TPL.closing.top;
   const supplierH = TPL.supplier.bottom - TPL.supplier.top;
-  const MIN_GAP_SIG = 20, ORIG_GAP_SIG = TPL.supplier.top - TPL.closing.bottom, GAP_TABLE = 8;
+  const ORIG_GAP_SIG = TPL.supplier.top - TPL.closing.bottom, GAP_TABLE = 8, MIN_GAP_SIG = Math.min(20, ORIG_GAP_SIG);
   const tailH = GAP_TABLE + closingH + MIN_GAP_SIG + supplierH;
 
   // Choose font size: shrink (down to 7pt) so everything fits on one page if possible.
